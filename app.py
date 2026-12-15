@@ -4,22 +4,33 @@ import re
 import socket
 import sqlite3
 import secrets
+import threading
 import uuid
 from datetime import date, datetime, timedelta
 from functools import wraps
 
 from dotenv import load_dotenv
 from flask import Flask, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
+_env_secret = os.getenv("SECRET_KEY", "").strip()
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config.update(
-    SECRET_KEY=os.getenv("SECRET_KEY") or secrets.token_urlsafe(32),
+    SECRET_KEY=_env_secret or secrets.token_urlsafe(32),
     DATABASE=os.getenv("DATABASE", "life_assistant.db"),
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=(
+        os.getenv("SESSION_COOKIE_SECURE", "").lower() in ("1", "true", "yes")
+        or bool(os.getenv("RENDER"))
+    ),
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7),
 )
+if not _env_secret:
+    app.logger.warning("SECRET_KEY is not set; using an ephemeral key. Sessions will reset on restart or across workers.")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, username TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -30,14 +41,34 @@ CREATE TABLE IF NOT EXISTS goals (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id 
 CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY(user_id) REFERENCES users(id));
 """
 
+_db_init_lock = threading.Lock()
+_initialized_db_paths = set()
+
+def _ensure_db_initialized(db, db_path):
+    with _db_init_lock:
+        if db_path != ":memory:" and db_path in _initialized_db_paths:
+            return
+        if db_path != ":memory:":
+            try:
+                db.execute("PRAGMA journal_mode = WAL")
+            except sqlite3.DatabaseError:
+                pass
+        db.executescript(SCHEMA)
+        migrate_users(db)
+        db.commit()
+        if db_path != ":memory:":
+            _initialized_db_paths.add(db_path)
+
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(app.config["DATABASE"])
+        db_path = app.config["DATABASE"]
+        needs_init = db_path == ":memory:" or not os.path.exists(db_path) or db_path not in _initialized_db_paths
+        g.db = sqlite3.connect(db_path, timeout=15.0)
         g.db.row_factory = sqlite3.Row
         g.db.execute("PRAGMA foreign_keys = ON")
-        g.db.executescript(SCHEMA)
-        migrate_users(g.db)
-        g.db.commit()
+        g.db.execute("PRAGMA busy_timeout = 5000")
+        if needs_init:
+            _ensure_db_initialized(g.db, db_path)
     return g.db
 
 @app.teardown_appcontext
@@ -203,7 +234,7 @@ def login():
         username = request.form.get("username", "").strip()
         user=get_db().execute("SELECT * FROM users WHERE username=? COLLATE NOCASE", (username,)).fetchone()
         if user and check_password_hash(user["password_hash"], request.form.get("password", "")):
-            session.clear(); session["user_id"] = user["id"]; return redirect(url_for("dashboard"))
+            session.clear(); session.permanent = True; session["user_id"] = user["id"]; return redirect(url_for("dashboard"))
         flash("Incorrect username or password.", "error")
     return render_template("auth.html", mode="login")
 
@@ -328,9 +359,11 @@ class AIConfigurationError(RuntimeError):
 class AIServiceError(RuntimeError):
     pass
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_REQUEST_TIMEOUT_MS = 12_000
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_REQUEST_TIMEOUT_MS = 10_000
 GEMINI_RETRY_ATTEMPTS = 2
+MAX_AI_MESSAGE_CHARS = 2000
+MAX_AI_HISTORY_MESSAGES = 8
 
 def gemini_http_options(types):
     """Bound retry time so transient upstream errors can recover before Gunicorn times out."""
@@ -342,7 +375,8 @@ def gemini_http_options(types):
             max_delay=1.0,
             exp_base=2.0,
             jitter=0.2,
-            http_status_codes=[408, 429, 500, 502, 503, 504],
+            # Do not blindly retry 429 quota exhaustion; retry transient upstream faults only.
+            http_status_codes=[408, 500, 502, 503, 504],
         ),
     )
 
@@ -361,9 +395,61 @@ def _gemini_error_details(exc, api_key):
     message = re.sub(r"(?i)(key\s*[=:]\s*)[^\s,;]+", r"\1[REDACTED]", message)
     return status, message[:500]
 
-def ask_ai(prompt):
+def _gemini_model_candidates():
+    primary = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", "")
+    candidates = [primary]
+    for item in raw_fallbacks.split(","):
+        model_name = item.strip()
+        if model_name and model_name not in candidates:
+            candidates.append(model_name)
+    return candidates
+
+def _build_gemini_contents(types, prompt, history=None):
+    if not history:
+        return prompt
+    contents = []
+    for item in history:
+        text = (item.get("content") or "").strip() if isinstance(item, dict) else (item["content"] or "").strip()
+        if not text:
+            continue
+        role = item.get("role") if isinstance(item, dict) else item["role"]
+        gemini_role = "model" if role == "assistant" else "user"
+        contents.append(types.Content(role=gemini_role, parts=[types.Part.from_text(text=text)]))
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=prompt)]))
+    return contents
+
+def _map_gemini_exception(exc, model, key):
+    status, diagnostic = _gemini_error_details(exc, key)
+    app.logger.warning(
+        "Gemini request failed: id=%s type=%s status=%s model=%s message=%s",
+        getattr(g, "request_id", "unknown") if has_request_context() else "unknown",
+        type(exc).__name__, status or "unknown", model, diagnostic,
+    )
+    lower_diag = diagnostic.lower()
+    if status in (401, 403):
+        return AIConfigurationError("Gemini rejected the API key or this key lacks permission. Check GEMINI_API_KEY in your deployment environment.")
+    if status == 429:
+        if any(marker in lower_diag for marker in ("per day", "freetier", "generaterequestsperday", "free_tier")):
+            return AIServiceError(
+                f"Gemini quota or rate limit reached: the daily free-tier quota for model '{model}' is exhausted. "
+                "Wait for the daily reset, switch GEMINI_MODEL (for example gemini-3.5-flash-lite), or check billing in Google AI Studio."
+            )
+        return AIServiceError("Gemini quota or rate limit reached. Please wait a moment and try again.")
+    if status == 404:
+        return AIConfigurationError(f"Gemini model '{model}' was not found or is unavailable to this API key. Check GEMINI_MODEL.")
+    if status == 400:
+        return AIServiceError(f"Gemini rejected the request (HTTP 400). Check the model and request configuration. {diagnostic}")
+    if status == 504 or "deadline_exceeded" in lower_diag or isinstance(exc, (TimeoutError, socket.timeout)) or "timeout" in type(exc).__name__.lower():
+        return AIServiceError("Gemini timed out before completing the response. Please try again.")
+    if status and status >= 500:
+        return AIServiceError("Gemini is temporarily unavailable. Please try again shortly.")
+    if isinstance(exc, (ConnectionError, OSError)) or any(word in type(exc).__name__.lower() for word in ("connect", "transport", "network")):
+        return AIServiceError("Could not connect to Gemini. Check the server's network connection and try again.")
+    return AIServiceError("Gemini could not complete the request. Please try again. If this continues, check the server log for the diagnostic.")
+
+def ask_ai(prompt, history=None):
     key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     if not key:
         raise AIConfigurationError("Gemini is not configured. Set GEMINI_API_KEY in Render Environment Variables (or in .env for local development).")
     system = (
@@ -378,43 +464,35 @@ def ask_ai(prompt):
         from google.genai import types
     except ImportError as exc:
         raise AIConfigurationError("Gemini support is not installed. Run: python -m pip install -r requirements.txt") from exc
-    try:
-        with genai.Client(api_key=key, http_options=gemini_http_options(types)) as client:
-            response = client.models.generate_content(
-                model=model,
-                contents=prompt,
-                config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
-            )
-            answer = (response.text or "").strip()
-        if not answer:
-            raise AIServiceError("Gemini returned an empty response. Please try again.")
-        return answer
-    except AIConfigurationError:
-        raise
-    except AIServiceError:
-        raise
-    except Exception as exc:
-        status, diagnostic = _gemini_error_details(exc, key)
-        app.logger.warning(
-            "Gemini request failed: id=%s type=%s status=%s message=%s",
-            getattr(g, "request_id", "unknown") if has_request_context() else "unknown",
-            type(exc).__name__, status or "unknown", diagnostic,
-        )
-        if status in (401, 403):
-            raise AIConfigurationError("Gemini rejected the API key or this key lacks permission. Check GEMINI_API_KEY in your deployment environment.") from exc
-        if status == 429:
-            raise AIServiceError("Gemini quota or rate limit reached. Please wait and try again later.") from exc
-        if status == 404:
-            raise AIConfigurationError(f"Gemini model '{model}' was not found or is unavailable to this API key. Check GEMINI_MODEL.") from exc
-        if status == 400:
-            raise AIServiceError(f"Gemini rejected the request (HTTP 400). Check the model and request configuration. {diagnostic}") from exc
-        if isinstance(exc, (TimeoutError, socket.timeout)) or "timeout" in type(exc).__name__.lower():
-            raise AIServiceError("Gemini timed out. Please try again.") from exc
-        if status and status >= 500:
-            raise AIServiceError("Gemini is temporarily unavailable. Please try again shortly.") from exc
-        if isinstance(exc, (ConnectionError, OSError)) or any(word in type(exc).__name__.lower() for word in ("connect", "transport", "network")):
-            raise AIServiceError("Could not connect to Gemini. Check the server's network connection and try again.") from exc
-        raise AIServiceError("Gemini could not complete the request. Please try again. If this continues, check the server log for the diagnostic.") from exc
+
+    models = _gemini_model_candidates()
+    contents = _build_gemini_contents(types, prompt, history)
+    last_mapped = None
+    with genai.Client(api_key=key, http_options=gemini_http_options(types)) as client:
+        for index, model in enumerate(models):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
+                )
+                answer = (response.text or "").strip()
+                if not answer:
+                    raise AIServiceError("Gemini returned an empty response. Please try again.")
+                return answer
+            except (AIConfigurationError, AIServiceError):
+                raise
+            except Exception as exc:
+                status, _ = _gemini_error_details(exc, key)
+                mapped = _map_gemini_exception(exc, model, key)
+                last_mapped = (mapped, exc)
+                can_fallback = (index + 1 < len(models)) and (status in (404, 429, 500, 502, 503, 504) or isinstance(exc, (TimeoutError, socket.timeout)))
+                if can_fallback:
+                    app.logger.info("Falling back from Gemini model '%s' to '%s'", model, models[index + 1])
+                    continue
+                raise mapped from exc
+    if last_mapped:
+        raise last_mapped[0] from last_mapped[1]
 
 @app.route("/ai")
 @login_required
@@ -426,7 +504,7 @@ def ai_page():
 @login_required
 def ai_api():
     request_id = g.request_id
-    body=request.get_json(silent=True) or {}
+    body=request.get_json(silent=True)
     if not isinstance(body, dict):
         app.logger.warning("AI request rejected in endpoint: id=%s reason=invalid_json_shape", request_id)
         return jsonify(error="Send a JSON object containing a message and mode."),400
@@ -436,20 +514,25 @@ def ai_api():
     valid_modes = ("chat", "daily_plan", "weekly_analysis", "suggestions")
     safe_mode = mode if isinstance(mode, str) and mode in valid_modes else "invalid"
     app.logger.info("AI endpoint entered: id=%s mode=%s message_chars=%d", request_id, safe_mode, len(message))
-    if mode not in ("chat","daily_plan","weekly_analysis","suggestions"): return jsonify(error="Unknown AI action."),400
+    if mode not in valid_modes: return jsonify(error="Unknown AI action."),400
     if mode=="chat" and not message: return jsonify(error="Please write a message."),400
+    if mode=="chat" and len(message) > MAX_AI_MESSAGE_CHARS:
+        return jsonify(error=f"Message is too long. Please keep it under {MAX_AI_MESSAGE_CHARS} characters."),400
     context=json.dumps(user_summary(),ensure_ascii=False)
     prompts={"daily_plan":"Create a realistic prioritized daily plan using this saved data. Include time blocks only as flexible suggestions.","weekly_analysis":"Analyze this saved data for weekly progress. Mention wins, blockers, and 3 practical next steps.","suggestions":"Give 4 personalized productivity suggestions based on this actual saved data."}
     query=message if mode=="chat" else prompts[mode]
     full=f"User data: {context}\n\nRequest: {query}"
+    db=get_db()
+    recent_rows=db.execute("SELECT role,content FROM chat_messages WHERE user_id=? ORDER BY id DESC LIMIT ?",(session["user_id"],MAX_AI_HISTORY_MESSAGES)).fetchall()
+    history=list(reversed(recent_rows))
     app.logger.info("AI forwarding to Gemini: id=%s", request_id)
     try:
-        answer=ask_ai(full)
+        answer=ask_ai(full, history=history) if history else ask_ai(full)
     except (AIConfigurationError, AIServiceError) as exc:
         app.logger.warning("AI request failed: id=%s error_type=%s", request_id, type(exc).__name__)
         return jsonify(error=str(exc)),503
     app.logger.info("AI response received: id=%s answer_chars=%d", request_id, len(answer))
-    db=get_db();db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"user",query));db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"assistant",answer));db.commit()
+    db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"user",query));db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"assistant",answer));db.commit()
     return jsonify(answer=answer)
 
 if __name__ == "__main__":

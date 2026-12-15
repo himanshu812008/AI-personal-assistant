@@ -273,6 +273,108 @@ class AIFlowTests(unittest.TestCase):
                 with self.assertRaisesRegex(assistant.AIConfigurationError, "model.*not found"):
                     assistant.ask_ai("test")
 
+    def test_504_deadline_exceeded_is_mapped_to_timeout_error(self):
+        class DeadlineExceeded(Exception):
+            code = 504
+            message = "Deadline expired before operation could complete. DEADLINE_EXCEEDED"
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise DeadlineExceeded()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertRaisesRegex(assistant.AIServiceError, "timed out"):
+                    assistant.ask_ai("test")
+
+    def test_daily_free_tier_quota_is_reported_clearly(self):
+        class DailyQuotaExceeded(Exception):
+            code = 429
+            message = "Generate content requests per day limit exceeded on Free Tier. GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise DailyQuotaExceeded()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertRaisesRegex(assistant.AIServiceError, "daily free-tier quota"):
+                    assistant.ask_ai("test")
+
+    def test_fallback_model_succeeds_when_primary_hits_429(self):
+        tried_models = []
+
+        class RateLimited(Exception):
+            code = 429
+            message = "quota exceeded"
+
+        class Models:
+            def generate_content(self, **kwargs):
+                tried_models.append(kwargs["model"])
+                if kwargs["model"] == "gemini-3.5-flash":
+                    raise RateLimited()
+                return type("Response", (), {"text": "fallback ok"})()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        env = {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-3.5-flash", "GEMINI_FALLBACK_MODELS": "gemini-3.5-flash-lite"}
+        with patch.dict(os.environ, env, clear=False):
+            with patch("google.genai.Client", Client):
+                self.assertEqual(assistant.ask_ai("test"), "fallback ok")
+        self.assertEqual(tried_models, ["gemini-3.5-flash", "gemini-3.5-flash-lite"])
+
+    def test_overlong_message_is_rejected_and_history_is_forwarded(self):
+        too_long = "a" * (assistant.MAX_AI_MESSAGE_CHARS + 1)
+        resp_long = self.post_chat(too_long)
+        self.assertEqual(resp_long.status_code, 400)
+
+        with assistant.app.app_context():
+            db = assistant.get_db()
+            db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)", (1, "user", "First question"))
+            db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)", (1, "assistant", "First reply"))
+            db.commit()
+
+        captured = {}
+
+        def fake_ask_ai(prompt, history=None):
+            captured["prompt"] = prompt
+            captured["history"] = history
+            return "Second reply"
+
+        with patch.object(assistant, "ask_ai", side_effect=fake_ask_ai):
+            resp = self.post_chat("Follow up")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual([h["role"] for h in captured["history"]], ["user", "assistant"])
+        self.assertEqual([h["content"] for h in captured["history"]], ["First question", "First reply"])
+
 
 if __name__ == "__main__":
     unittest.main()

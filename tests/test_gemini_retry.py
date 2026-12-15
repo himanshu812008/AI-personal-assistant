@@ -33,7 +33,7 @@ class GeminiRetryTests(unittest.TestCase):
                         "candidatesTokenCount": 1,
                         "totalTokenCount": 2,
                     },
-                    "modelVersion": "gemini-3.8-flash",
+                    "modelVersion": "gemini-3.5-flash-lite",
                 },
                 request=request,
             )
@@ -49,7 +49,7 @@ class GeminiRetryTests(unittest.TestCase):
         client = genai.Client(api_key="test-key", http_options=options)
         try:
             result = client.models.generate_content(
-                model="gemini-3.8-flash",
+                model="gemini-3.5-flash-lite",
                 contents="test prompt",
             )
         finally:
@@ -63,6 +63,7 @@ class GeminiRetryTests(unittest.TestCase):
         options = gemini_http_options(types)
         self.assertEqual(options.retry_options.attempts, 2)
         self.assertIn(503, options.retry_options.http_status_codes)
+        self.assertNotIn(429, options.retry_options.http_status_codes)
         self.assertEqual(options.timeout, GEMINI_REQUEST_TIMEOUT_MS)
         self.assertLessEqual(2 * options.timeout + 1000, 30_000)
 

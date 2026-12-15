@@ -25,7 +25,7 @@ A beginner-friendly Flask productivity app with private accounts, tasks, habits,
    notepad .env
    ```
 
-   Set a long, random `SECRET_KEY`. To enable AI, add your Google AI Studio key after `GEMINI_API_KEY=` and set `GEMINI_MODEL=gemini-3.8-flash`. The key is used only by Flask on the server and is never sent to the browser. On Render, set `GEMINI_API_KEY`, `GEMINI_MODEL`, and a stable `SECRET_KEY` under **Environment** for the service; a local `.env` file is not deployed automatically.
+   Set a long, random `SECRET_KEY`. To enable AI, add your Google AI Studio key after `GEMINI_API_KEY=` and set `GEMINI_MODEL=gemini-3.5-flash-lite` (optionally set `GEMINI_FALLBACK_MODELS` for comma-separated fallback models). The key is used only by Flask on the server and is never sent to the browser. On Render, set `GEMINI_API_KEY`, `GEMINI_MODEL`, and a stable `SECRET_KEY` under **Environment** for the service; a local `.env` file is not deployed automatically. Recommended Gunicorn start command for SQLite: `gunicorn app:app --workers 1 --threads 4 --timeout 45`.
 
 5. Run the app:
 

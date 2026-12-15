@@ -2,4 +2,7 @@
 .venv/
 __pycache__/
 *.pyc
+*.bak
 life_assistant.db
+life_assistant.db-*
+life_assistant.db.*
