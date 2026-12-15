@@ -347,13 +347,13 @@ def ask_ai(prompt):
     except ImportError as exc:
         raise AIConfigurationError("Gemini support is not installed. Run: python -m pip install -r requirements.txt") from exc
     try:
-        client = genai.Client(api_key=key, http_options=gemini_http_options(types))
-        response = client.models.generate_content(
-            model=model,
-            contents=prompt,
-            config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
-        )
-        answer = (response.text or "").strip()
+        with genai.Client(api_key=key, http_options=gemini_http_options(types)) as client:
+            response = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(system_instruction=system, temperature=0.7),
+            )
+            answer = (response.text or "").strip()
         if not answer:
             raise AIServiceError("Gemini returned an empty response. Please try again.")
         return answer

@@ -1,0 +1,210 @@
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import app as assistant
+
+
+class AIFlowTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.original_config = {
+            "TESTING": assistant.app.config["TESTING"],
+            "DATABASE": assistant.app.config["DATABASE"],
+            "SECRET_KEY": assistant.app.config["SECRET_KEY"],
+        }
+        assistant.app.config.update(
+            TESTING=True,
+            DATABASE=os.path.join(self.temp_dir.name, "assistant-test.sqlite"),
+            SECRET_KEY="test-session-secret",
+        )
+        with assistant.app.app_context():
+            db = assistant.get_db()
+            db.execute(
+                "INSERT INTO users(name,username,password_hash) VALUES(?,?,?)",
+                ("Test User", "testuser", "unused-test-hash"),
+            )
+            db.commit()
+        self.client = assistant.app.test_client()
+        with self.client.session_transaction() as session:
+            session["user_id"] = 1
+            session["csrf_token"] = "test-csrf"
+
+    def tearDown(self):
+        assistant.app.config.update(self.original_config)
+        self.temp_dir.cleanup()
+
+    def post_chat(self, message="Plan btao aaj ka"):
+        return self.client.post(
+            "/api/ai",
+            json={"message": message, "mode": "chat"},
+            headers={"X-CSRF-Token": "test-csrf"},
+        )
+
+    def test_flask_starts_and_ai_page_has_expected_elements(self):
+        self.assertEqual(self.client.get("/ai").status_code, 200)
+        page = self.client.get("/ai").get_data(as_text=True)
+        self.assertIn('id="chat-form"', page)
+        self.assertIn('id="chat-input"', page)
+        self.assertIn('id="messages"', page)
+
+    def test_frontend_uses_ai_endpoint_and_expected_json_shape(self):
+        script = (Path(__file__).resolve().parents[1] / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("fetch('/api/ai'", script)
+        self.assertIn("JSON.stringify({ message, mode })", script)
+        self.assertIn("'X-CSRF-Token': csrf", script)
+
+    def test_api_success_returns_answer_and_persists_scoped_history(self):
+        with patch.object(assistant, "ask_ai", return_value="Aaj ke 3 kaam prioritize karein."):
+            response = self.post_chat()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["answer"], "Aaj ke 3 kaam prioritize karein.")
+        with assistant.app.app_context():
+            rows = assistant.get_db().execute(
+                "SELECT role,content FROM chat_messages WHERE user_id=1 ORDER BY id"
+            ).fetchall()
+        self.assertEqual([row["role"] for row in rows], ["user", "assistant"])
+        self.assertEqual(rows[0]["content"], "Plan btao aaj ka")
+
+    def test_api_returns_service_error_as_json(self):
+        with patch.object(assistant, "ask_ai", side_effect=assistant.AIServiceError("Gemini timed out.")):
+            response = self.post_chat()
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json(), {"error": "Gemini timed out."})
+
+    def test_missing_key_is_configuration_error(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
+            with self.assertRaisesRegex(assistant.AIConfigurationError, "GEMINI_API_KEY"):
+                assistant.ask_ai("test")
+
+    def test_ask_ai_uses_server_key_default_model_and_closes_client(self):
+        state = {"closed": False, "model": None, "key": None}
+
+        class Models:
+            def generate_content(self, **kwargs):
+                state["model"] = kwargs["model"]
+                return type("Response", (), {"text": "  Gemini answer  "})()
+
+        class Client:
+            def __init__(self, **kwargs):
+                state["key"] = kwargs["api_key"]
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                state["closed"] = True
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "server-only-test-key"}, clear=True):
+            with patch("google.genai.Client", Client):
+                self.assertEqual(assistant.ask_ai("test"), "Gemini answer")
+        self.assertTrue(state["closed"])
+        self.assertEqual(state["key"], "server-only-test-key")
+        self.assertEqual(state["model"], assistant.DEFAULT_GEMINI_MODEL)
+
+    def test_invalid_key_is_mapped_without_echoing_key(self):
+        secret = "mock-key-that-must-not-be-logged"
+
+        class Unauthorized(Exception):
+            code = 401
+
+            def __init__(self):
+                self.message = f"invalid key={secret}"
+                super().__init__(self.message)
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise Unauthorized()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": secret}, clear=False):
+            with patch("google.genai.Client", Client), self.assertLogs(assistant.app.logger, "WARNING") as logs:
+                with self.assertRaisesRegex(assistant.AIConfigurationError, "rejected"):
+                    assistant.ask_ai("test")
+        self.assertTrue(any("status=401" in line for line in logs.output))
+        self.assertNotIn(secret, "\n".join(logs.output))
+
+    def test_timeout_is_reported(self):
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise TimeoutError("request timeout")
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertRaisesRegex(assistant.AIServiceError, "timed out"):
+                    assistant.ask_ai("test")
+
+    def test_quota_limit_is_reported(self):
+        class RateLimited(Exception):
+            code = 429
+            message = "quota exceeded"
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise RateLimited("quota exceeded")
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertRaisesRegex(assistant.AIServiceError, "quota or rate limit"):
+                    assistant.ask_ai("test")
+
+    def test_unsupported_model_is_reported(self):
+        class ModelNotFound(Exception):
+            code = 404
+            message = "model not found"
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise ModelNotFound("model not found")
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertRaisesRegex(assistant.AIConfigurationError, "model.*not found"):
+                    assistant.ask_ai("test")
+
+
+if __name__ == "__main__":
+    unittest.main()
