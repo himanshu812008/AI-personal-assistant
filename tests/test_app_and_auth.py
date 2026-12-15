@@ -169,6 +169,42 @@ class AppAuthAndDataTests(unittest.TestCase):
         self.assertIn("AbortController", script)
         self.assertIn("REQUEST_TIMEOUT_MS", script)
         self.assertIn("input.value = message", script)
+        self.assertIn("userItem?.remove()", script)
+
+    def test_health_endpoint_reports_non_secret_runtime_status(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "top-secret-key", "GEMINI_MODEL": "gemini-3.5-flash-lite"}, clear=False):
+            resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["db"], "ok")
+        self.assertEqual(data["gemini_model"], "gemini-3.5-flash-lite")
+        self.assertTrue(data["gemini_configured"])
+        self.assertNotIn("top-secret-key", str(data))
+
+    def test_api_404_returns_json_and_nested_db_path_creates_parent_dir(self):
+        nested_db = os.path.join(self.temp_dir.name, "nested", "disk", "assistant.sqlite")
+        assistant.app.config["DATABASE"] = nested_db
+        try:
+            resp = self.client.get("/api/nonexistent-endpoint")
+            self.assertEqual(resp.status_code, 404)
+            self.assertIn("error", resp.get_json())
+            with assistant.app.app_context():
+                db = assistant.get_db()
+                db.execute("INSERT INTO users(name,username,password_hash) VALUES(?,?,?)", ("Disk", "diskuser", "hash"))
+                db.commit()
+            self.assertTrue(os.path.exists(nested_db))
+        finally:
+            assistant._initialized_db_paths.discard(nested_db)
+
+    def test_procfile_and_wsgi_entrypoint_are_production_ready(self):
+        root = Path(__file__).resolve().parents[1]
+        procfile = (root / "Procfile").read_text(encoding="utf-8").strip()
+        self.assertIn("gunicorn app:app", procfile)
+        self.assertIn("--workers 1", procfile)
+        self.assertIn("--timeout 45", procfile)
+        self.assertTrue(callable(assistant.app))
+        self.assertEqual(self.client.get("/login").status_code, 200)
 
 
 if __name__ == "__main__":

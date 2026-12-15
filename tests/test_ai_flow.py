@@ -375,6 +375,73 @@ class AIFlowTests(unittest.TestCase):
         self.assertEqual([h["role"] for h in captured["history"]], ["user", "assistant"])
         self.assertEqual([h["content"] for h in captured["history"]], ["First question", "First reply"])
 
+    def test_gemini_model_env_is_authoritative_and_strips_quotes(self):
+        seen_models = []
+
+        class Models:
+            def generate_content(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                return type("Response", (), {"text": "ok"})()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        env = {"GEMINI_API_KEY": "secret-key-val", "GEMINI_MODEL": ' "gemini-3.5-flash-lite" ', "GEMINI_FALLBACK_MODELS": ""}
+        with patch.dict(os.environ, env, clear=True):
+            with patch("google.genai.Client", Client), self.assertLogs(assistant.app.logger, "INFO") as logs:
+                ans = assistant.ask_ai("private prompt text")
+        self.assertEqual(ans, "ok")
+        self.assertEqual(seen_models, ["gemini-3.5-flash-lite"])
+        joined = "\n".join(logs.output)
+        self.assertIn("model=gemini-3.5-flash-lite", joined)
+        self.assertNotIn("secret-key-val", joined)
+        self.assertNotIn("private prompt text", joined)
+
+    def test_no_silent_fallback_when_fallback_models_unset(self):
+        seen_models = []
+
+        class RateLimited(Exception):
+            code = 429
+            message = "quota exceeded"
+
+        class Models:
+            def generate_content(self, **kwargs):
+                seen_models.append(kwargs["model"])
+                raise RateLimited()
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+        env = {"GEMINI_API_KEY": "test-key", "GEMINI_MODEL": "gemini-3.5-flash-lite"}
+        with patch.dict(os.environ, env, clear=True):
+            with patch("google.genai.Client", Client):
+                with self.assertRaises(assistant.AIServiceError):
+                    assistant.ask_ai("test")
+        self.assertEqual(seen_models, ["gemini-3.5-flash-lite"])
+
+    def test_load_dotenv_does_not_override_existing_render_env_model(self):
+        from dotenv import load_dotenv
+
+        env_file = Path(self.temp_dir.name) / ".env"
+        env_file.write_text("GEMINI_MODEL=gemini-3.5-flash\n", encoding="utf-8")
+        with patch.dict(os.environ, {"GEMINI_MODEL": "gemini-3.5-flash-lite"}, clear=False):
+            load_dotenv(env_file)
+            self.assertEqual(assistant._gemini_model_candidates(), ["gemini-3.5-flash-lite"])
+
 
 if __name__ == "__main__":
     unittest.main()

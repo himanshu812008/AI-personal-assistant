@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import socket
@@ -11,16 +12,23 @@ from functools import wraps
 
 from dotenv import load_dotenv
 from flask import Flask, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
+def _clean_env_value(value):
+    cleaned = (value or "").strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
 load_dotenv()
-_env_secret = os.getenv("SECRET_KEY", "").strip()
+_env_secret = _clean_env_value(os.getenv("SECRET_KEY", ""))
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 app.config.update(
     SECRET_KEY=_env_secret or secrets.token_urlsafe(32),
-    DATABASE=os.getenv("DATABASE", "life_assistant.db"),
+    DATABASE=_clean_env_value(os.getenv("DATABASE", "life_assistant.db")) or "life_assistant.db",
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=(
@@ -29,6 +37,8 @@ app.config.update(
     ),
     PERMANENT_SESSION_LIFETIME=timedelta(days=7),
 )
+if app.logger.level == logging.NOTSET or app.logger.level > logging.INFO:
+    app.logger.setLevel(logging.INFO)
 if not _env_secret:
     app.logger.warning("SECRET_KEY is not set; using an ephemeral key. Sessions will reset on restart or across workers.")
 
@@ -62,6 +72,10 @@ def _ensure_db_initialized(db, db_path):
 def get_db():
     if "db" not in g:
         db_path = app.config["DATABASE"]
+        if db_path != ":memory:":
+            parent_dir = os.path.dirname(db_path)
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
         needs_init = db_path == ":memory:" or not os.path.exists(db_path) or db_path not in _initialized_db_paths
         g.db = sqlite3.connect(db_path, timeout=15.0)
         g.db.row_factory = sqlite3.Row
@@ -204,7 +218,9 @@ def data_context():
 @app.route("/")
 def index():
     if "user_id" in session:
-        return redirect(url_for("dashboard"))
+        if current_user() is not None:
+            return redirect(url_for("dashboard"))
+        session.clear()
     has_users = get_db().execute("SELECT 1 FROM users LIMIT 1").fetchone()
     return redirect(url_for("login" if has_users else "register"))
 
@@ -396,14 +412,25 @@ def _gemini_error_details(exc, api_key):
     return status, message[:500]
 
 def _gemini_model_candidates():
-    primary = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    primary = _clean_env_value(os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)) or DEFAULT_GEMINI_MODEL
     raw_fallbacks = os.getenv("GEMINI_FALLBACK_MODELS", "")
     candidates = [primary]
     for item in raw_fallbacks.split(","):
-        model_name = item.strip()
+        model_name = _clean_env_value(item)
         if model_name and model_name not in candidates:
             candidates.append(model_name)
     return candidates
+
+def _gemini_config_status():
+    raw_env_model = _clean_env_value(os.getenv("GEMINI_MODEL", ""))
+    candidates = _gemini_model_candidates()
+    return {
+        "selected_model": candidates[0],
+        "candidates": candidates,
+        "env_model_set": bool(raw_env_model),
+        "fallback_count": len(candidates) - 1,
+        "key_configured": bool(_clean_env_value(os.getenv("GEMINI_API_KEY", ""))),
+    }
 
 def _build_gemini_contents(types, prompt, history=None):
     if not history:
@@ -449,7 +476,7 @@ def _map_gemini_exception(exc, model, key):
     return AIServiceError("Gemini could not complete the request. Please try again. If this continues, check the server log for the diagnostic.")
 
 def ask_ai(prompt, history=None):
-    key = os.getenv("GEMINI_API_KEY", "").strip()
+    key = _clean_env_value(os.getenv("GEMINI_API_KEY", ""))
     if not key:
         raise AIConfigurationError("Gemini is not configured. Set GEMINI_API_KEY in Render Environment Variables (or in .env for local development).")
     system = (
@@ -467,9 +494,14 @@ def ask_ai(prompt, history=None):
 
     models = _gemini_model_candidates()
     contents = _build_gemini_contents(types, prompt, history)
+    request_id = getattr(g, "request_id", "unknown") if has_request_context() else "unknown"
     last_mapped = None
     with genai.Client(api_key=key, http_options=gemini_http_options(types)) as client:
         for index, model in enumerate(models):
+            app.logger.info(
+                "Gemini request starting: id=%s model=%s attempt=%d/%d",
+                request_id, model, index + 1, len(models),
+            )
             try:
                 response = client.models.generate_content(
                     model=model,
@@ -479,6 +511,7 @@ def ask_ai(prompt, history=None):
                 answer = (response.text or "").strip()
                 if not answer:
                     raise AIServiceError("Gemini returned an empty response. Please try again.")
+                app.logger.info("Gemini response succeeded: id=%s model=%s", request_id, model)
                 return answer
             except (AIConfigurationError, AIServiceError):
                 raise
@@ -493,6 +526,49 @@ def ask_ai(prompt, history=None):
                 raise mapped from exc
     if last_mapped:
         raise last_mapped[0] from last_mapped[1]
+
+_startup_gemini = _gemini_config_status()
+app.logger.info(
+    "Startup configuration: model=%s env_model_set=%s fallback_count=%d key_configured=%s secret_key_set=%s render=%s",
+    _startup_gemini["selected_model"],
+    _startup_gemini["env_model_set"],
+    _startup_gemini["fallback_count"],
+    _startup_gemini["key_configured"],
+    bool(_env_secret),
+    bool(os.getenv("RENDER")),
+)
+
+@app.route("/health")
+def health():
+    config_status = _gemini_config_status()
+    db_ok = True
+    try:
+        get_db().execute("SELECT 1").fetchone()
+    except sqlite3.Error as exc:
+        db_ok = False
+        app.logger.error("Health check DB failure: %s", type(exc).__name__)
+    payload = {
+        "status": "ok" if db_ok else "degraded",
+        "db": "ok" if db_ok else "error",
+        "gemini_model": config_status["selected_model"],
+        "gemini_env_model_set": config_status["env_model_set"],
+        "gemini_configured": config_status["key_configured"],
+        "secret_key_configured": bool(_env_secret),
+    }
+    return jsonify(payload), (200 if db_ok else 503)
+
+@app.errorhandler(HTTPException)
+def handle_http_exception(exc):
+    if request.path.startswith("/api/"):
+        return jsonify(error=exc.description or "Request error."), exc.code or 400
+    return exc
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(exc):
+    app.logger.exception("Unhandled error: id=%s path=%s type=%s", getattr(g, "request_id", "unknown"), request.path, type(exc).__name__)
+    if request.path.startswith("/api/"):
+        return jsonify(error="An unexpected server error occurred. Please try again."), 500
+    return ("Internal Server Error", 500)
 
 @app.route("/ai")
 @login_required

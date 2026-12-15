@@ -50,4 +50,5 @@ python -m flask --app app init-db
 - AI uses the official Google Gen AI Python SDK with Gemini. Requests accept English, Hindi, and Hinglish; the model is told to reply in the language used in the request.
 - Without `GEMINI_API_KEY`, the app shows clear setup instructions instead of inventing an AI reply. If the key is missing on Render, add it in the service's **Environment** settings and redeploy/restart.
 - Forms and AI requests use a per-session CSRF token. Session cookies are HTTP-only and SameSite=Lax.
+- `Procfile` configures Gunicorn (`--workers 1 --threads 4 --timeout 45`) for SQLite concurrency, and `GET /health` exposes non-secret database and model configuration status.
 - Never commit `.env` or the generated `life_assistant.db` file.

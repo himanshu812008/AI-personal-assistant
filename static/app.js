@@ -11,12 +11,15 @@ document.addEventListener('DOMContentLoaded', () => {
   const REQUEST_TIMEOUT_MS = 28000;
   let pending = false;
 
+  if (!input || !messages || !sendButton || !status) return;
+
   function addMessage(role, text) {
     const item = document.createElement('div');
     item.className = `message ${role}`;
     item.textContent = text;
     messages.appendChild(item);
     messages.scrollTop = messages.scrollHeight;
+    return item;
   }
 
   function setLoading(isLoading) {
@@ -34,7 +37,7 @@ document.addEventListener('DOMContentLoaded', () => {
       || `web-${Date.now()}-${Math.random().toString(16).slice(2)}`;
     const welcome = document.querySelector('#welcome');
     if (welcome) welcome.remove();
-    if (mode === 'chat') addMessage('user', message);
+    const userItem = mode === 'chat' ? addMessage('user', message) : null;
     setLoading(true);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timerId = controller ? setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS) : null;
@@ -72,6 +75,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (error) {
       if (mode === 'chat' && !input.value) {
         input.value = message;
+        userItem?.remove();
       }
       if (error.name === 'AbortError') {
         addMessage('assistant', `Request timed out waiting for the server. Please try again. (Request ID: ${requestId})`);
