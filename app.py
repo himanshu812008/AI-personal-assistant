@@ -4,11 +4,12 @@ import re
 import socket
 import sqlite3
 import secrets
+import uuid
 from datetime import date, datetime, timedelta
 from functools import wraps
 
 from dotenv import load_dotenv
-from flask import Flask, flash, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 load_dotenv()
@@ -122,11 +123,42 @@ def inject_template_helpers():
     return {"csrf_token": csrf_token}
 
 @app.before_request
+def assign_request_id():
+    # Accept a bounded browser-generated ID so frontend errors and server logs correlate.
+    supplied_id = request.headers.get("X-Request-ID", "")
+    g.request_id = supplied_id if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", supplied_id) else uuid.uuid4().hex
+    if request.path == "/api/ai":
+        app.logger.info(
+            "AI request received: id=%s method=%s path=%s content_type=%s session_present=%s csrf_present=%s",
+            g.request_id,
+            request.method,
+            request.path,
+            request.mimetype or "unknown",
+            bool(session.get("user_id")),
+            bool(request.headers.get("X-CSRF-Token")),
+        )
+
+@app.after_request
+def expose_request_id(response):
+    request_id = getattr(g, "request_id", None)
+    if request_id:
+        response.headers["X-Request-ID"] = request_id
+        if request.path == "/api/ai" and response.is_json:
+            payload = response.get_json(silent=True)
+            if isinstance(payload, dict):
+                payload.setdefault("request_id", request_id)
+                response.set_data(json.dumps(payload))
+                response.content_type = "application/json"
+    return response
+
+@app.before_request
 def protect_unsafe_requests():
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         submitted = request.headers.get("X-CSRF-Token") or request.form.get("csrf_token")
         if not submitted or not secrets.compare_digest(submitted, csrf_token()):
             if request.path.startswith("/api/"):
+                if request.path == "/api/ai":
+                    app.logger.warning("AI request rejected before endpoint: id=%s reason=csrf", g.request_id)
                 return jsonify(error="Your session form token is missing or expired. Refresh the page and try again."), 400
             flash("Your form expired. Please try again.", "error")
             return redirect(request.referrer or url_for("index"))
@@ -363,7 +395,11 @@ def ask_ai(prompt):
         raise
     except Exception as exc:
         status, diagnostic = _gemini_error_details(exc, key)
-        app.logger.warning("Gemini request failed: type=%s status=%s message=%s", type(exc).__name__, status or "unknown", diagnostic)
+        app.logger.warning(
+            "Gemini request failed: id=%s type=%s status=%s message=%s",
+            getattr(g, "request_id", "unknown") if has_request_context() else "unknown",
+            type(exc).__name__, status or "unknown", diagnostic,
+        )
         if status in (401, 403):
             raise AIConfigurationError("Gemini rejected the API key or this key lacks permission. Check GEMINI_API_KEY in your deployment environment.") from exc
         if status == 429:
@@ -389,15 +425,30 @@ def ai_page():
 @app.post("/api/ai")
 @login_required
 def ai_api():
-    body=request.get_json(silent=True) or {}; message=body.get("message","").strip(); mode=body.get("mode","chat")
+    request_id = g.request_id
+    body=request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        app.logger.warning("AI request rejected in endpoint: id=%s reason=invalid_json_shape", request_id)
+        return jsonify(error="Send a JSON object containing a message and mode."),400
+    raw_message = body.get("message", "")
+    message = raw_message.strip() if isinstance(raw_message, str) else ""
+    mode=body.get("mode","chat")
+    valid_modes = ("chat", "daily_plan", "weekly_analysis", "suggestions")
+    safe_mode = mode if isinstance(mode, str) and mode in valid_modes else "invalid"
+    app.logger.info("AI endpoint entered: id=%s mode=%s message_chars=%d", request_id, safe_mode, len(message))
     if mode not in ("chat","daily_plan","weekly_analysis","suggestions"): return jsonify(error="Unknown AI action."),400
     if mode=="chat" and not message: return jsonify(error="Please write a message."),400
     context=json.dumps(user_summary(),ensure_ascii=False)
     prompts={"daily_plan":"Create a realistic prioritized daily plan using this saved data. Include time blocks only as flexible suggestions.","weekly_analysis":"Analyze this saved data for weekly progress. Mention wins, blockers, and 3 practical next steps.","suggestions":"Give 4 personalized productivity suggestions based on this actual saved data."}
     query=message if mode=="chat" else prompts[mode]
     full=f"User data: {context}\n\nRequest: {query}"
-    try: answer=ask_ai(full)
-    except (AIConfigurationError, AIServiceError) as exc: return jsonify(error=str(exc)),503
+    app.logger.info("AI forwarding to Gemini: id=%s", request_id)
+    try:
+        answer=ask_ai(full)
+    except (AIConfigurationError, AIServiceError) as exc:
+        app.logger.warning("AI request failed: id=%s error_type=%s", request_id, type(exc).__name__)
+        return jsonify(error=str(exc)),503
+    app.logger.info("AI response received: id=%s answer_chars=%d", request_id, len(answer))
     db=get_db();db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"user",query));db.execute("INSERT INTO chat_messages(user_id,role,content) VALUES(?,?,?)",(session["user_id"],"assistant",answer));db.commit()
     return jsonify(answer=answer)
 

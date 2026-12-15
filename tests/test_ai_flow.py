@@ -55,6 +55,73 @@ class AIFlowTests(unittest.TestCase):
         self.assertIn("fetch('/api/ai'", script)
         self.assertIn("JSON.stringify({ message, mode })", script)
         self.assertIn("'X-CSRF-Token': csrf", script)
+        self.assertIn("credentials: 'same-origin'", script)
+        self.assertIn("'X-Request-ID': requestId", script)
+
+    def test_ai_request_logs_are_correlated_and_return_request_id(self):
+        with patch.object(assistant, "ask_ai", return_value="Aaj ke 3 kaam prioritize karein."):
+            with self.assertLogs(assistant.app.logger, "INFO") as logs:
+                response = self.client.post(
+                    "/api/ai",
+                    json={"message": "Plan btao aaj ka", "mode": "chat"},
+                    headers={"X-CSRF-Token": "test-csrf", "X-Request-ID": "web-test-123"},
+                )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Request-ID"], "web-test-123")
+        self.assertEqual(response.get_json()["request_id"], "web-test-123")
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("AI request received: id=web-test-123", joined_logs)
+        self.assertIn("AI endpoint entered: id=web-test-123", joined_logs)
+        self.assertIn("AI forwarding to Gemini: id=web-test-123", joined_logs)
+        self.assertIn("AI response received: id=web-test-123", joined_logs)
+        self.assertNotIn("Plan btao aaj ka", joined_logs)
+
+    def test_csrf_rejection_is_logged_before_route_and_correlated(self):
+        with self.assertLogs(assistant.app.logger, "WARNING") as logs:
+            response = self.client.post(
+                "/api/ai",
+                json={"message": "test", "mode": "chat"},
+                headers={"X-Request-ID": "web-csrf-check"},
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["request_id"], "web-csrf-check")
+        self.assertTrue(any("AI request rejected before endpoint: id=web-csrf-check reason=csrf" in line for line in logs.output))
+
+    def test_upstream_error_log_uses_frontend_request_id_and_status(self):
+        class UpstreamUnavailable(Exception):
+            code = 503
+            message = "temporary overload"
+
+        class Models:
+            def generate_content(self, **_kwargs):
+                raise UpstreamUnavailable("temporary overload")
+
+        class Client:
+            def __init__(self, **_kwargs):
+                self.models = Models()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-server-key"}, clear=False):
+            with patch("google.genai.Client", Client):
+                with self.assertLogs(assistant.app.logger, "WARNING") as logs:
+                    response = self.client.post(
+                        "/api/ai",
+                        json={"message": "test", "mode": "chat"},
+                        headers={"X-CSRF-Token": "test-csrf", "X-Request-ID": "web-upstream-503"},
+                    )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["request_id"], "web-upstream-503")
+        joined_logs = "\n".join(logs.output)
+        self.assertIn("Gemini request failed: id=web-upstream-503 type=UpstreamUnavailable status=503", joined_logs)
+        self.assertIn("AI request failed: id=web-upstream-503", joined_logs)
+        self.assertNotIn("test-server-key", joined_logs)
 
     def test_api_success_returns_answer_and_persists_scoped_history(self):
         with patch.object(assistant, "ask_ai", return_value="Aaj ke 3 kaam prioritize karein."):
@@ -73,7 +140,8 @@ class AIFlowTests(unittest.TestCase):
         with patch.object(assistant, "ask_ai", side_effect=assistant.AIServiceError("Gemini timed out.")):
             response = self.post_chat()
         self.assertEqual(response.status_code, 503)
-        self.assertEqual(response.get_json(), {"error": "Gemini timed out."})
+        self.assertEqual(response.get_json()["error"], "Gemini timed out.")
+        self.assertEqual(response.get_json()["request_id"], response.headers["X-Request-ID"])
 
     def test_missing_key_is_configuration_error(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}, clear=False):
