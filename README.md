@@ -25,7 +25,7 @@ A beginner-friendly Flask productivity app with private accounts, tasks, habits,
    notepad .env
    ```
 
-   Set a long, random `SECRET_KEY`. To enable AI, add your Google AI Studio key after `GEMINI_API_KEY=` and keep `GEMINI_MODEL=gemini-2.5-flash`. The key is used only by Flask on the server and is never sent to the browser.
+   Set a long, random `SECRET_KEY`. To enable AI, add your Google AI Studio key after `GEMINI_API_KEY=` and set `GEMINI_MODEL=gemini-3.8-flash`. The key is used only by Flask on the server and is never sent to the browser. On Render, set `GEMINI_API_KEY`, `GEMINI_MODEL`, and a stable `SECRET_KEY` under **Environment** for the service; a local `.env` file is not deployed automatically.
 
 5. Run the app:
 
@@ -48,6 +48,6 @@ python -m flask --app app init-db
 - Existing email-based databases are migrated automatically and are never deleted. A legacy account receives a username based on the part before its old email's `@` (or `user<ID>` if needed); add `-1`, `-2`, and so on if that username was already taken. Its existing password and all tasks, habits, goals, and chat history are preserved. The old email column is retained only in legacy SQLite databases for compatibility and is no longer read, shown, or used for login.
 - Tasks, habits, goals, and AI history are scoped to the signed-in user.
 - AI uses the official Google Gen AI Python SDK with Gemini. Requests accept English, Hindi, and Hinglish; the model is told to reply in the language used in the request.
-- Without `GEMINI_API_KEY`, the app shows clear setup instructions instead of inventing an AI reply.
+- Without `GEMINI_API_KEY`, the app shows clear setup instructions instead of inventing an AI reply. If the key is missing on Render, add it in the service's **Environment** settings and redeploy/restart.
 - Forms and AI requests use a per-session CSRF token. Session cookies are HTTP-only and SameSite=Lax.
 - Never commit `.env` or the generated `life_assistant.db` file.

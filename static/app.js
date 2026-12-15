@@ -39,8 +39,19 @@ document.addEventListener('DOMContentLoaded', () => {
         headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf || '' },
         body: JSON.stringify({ message, mode })
       });
-      const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.error || 'Unable to contact the AI service.');
+      const contentType = response.headers.get('content-type') || '';
+      const data = contentType.includes('application/json')
+        ? await response.json().catch(() => ({}))
+        : {};
+      if (!response.ok) {
+        const detail = typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `The server returned HTTP ${response.status}. Please try again.`;
+        throw new Error(detail);
+      }
+      if (typeof data.answer !== 'string' || !data.answer.trim()) {
+        throw new Error('The server returned an empty AI response. Please try again.');
+      }
       addMessage('assistant', data.answer);
     } catch (error) {
       addMessage('assistant', `Could not complete that request: ${error.message}`);

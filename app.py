@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 import sqlite3
 import secrets
 from datetime import date, datetime, timedelta
@@ -55,6 +56,8 @@ def login_required(view):
     def wrapped(*args, **kwargs):
         if "user_id" not in session or current_user() is None:
             session.clear()
+            if request.path.startswith("/api/"):
+                return jsonify(error="Your session has expired. Please log in again."), 401
             flash("Please log in first.", "error"); return redirect(url_for("login"))
         return view(*args, **kwargs)
     return wrapped
@@ -293,11 +296,28 @@ class AIConfigurationError(RuntimeError):
 class AIServiceError(RuntimeError):
     pass
 
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+def _gemini_error_details(exc, api_key):
+    """Extract diagnostics across google-genai and transport exceptions."""
+    response = getattr(exc, "response", None)
+    status = (getattr(exc, "code", None) or getattr(exc, "status_code", None)
+              or getattr(response, "status_code", None))
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    message = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+    if api_key:
+        message = message.replace(api_key, "[REDACTED]")
+    message = re.sub(r"(?i)(key\s*[=:]\s*)[^\s,;]+", r"\1[REDACTED]", message)
+    return status, message[:500]
+
 def ask_ai(prompt):
     key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
     if not key:
-        raise AIConfigurationError("Gemini is not configured. Add GEMINI_API_KEY to .env, then restart the app.")
+        raise AIConfigurationError("Gemini is not configured. Set GEMINI_API_KEY in Render Environment Variables (or in .env for local development).")
     system = (
         "You are AI Life Assistant, a helpful and concise productivity coach. "
         "Reply in the same language as the user: English, Hindi, or Hinglish. "
@@ -311,7 +331,7 @@ def ask_ai(prompt):
     except ImportError as exc:
         raise AIConfigurationError("Gemini support is not installed. Run: python -m pip install -r requirements.txt") from exc
     try:
-        client = genai.Client(api_key=key)
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30000))
         response = client.models.generate_content(
             model=model,
             contents=prompt,
@@ -326,16 +346,23 @@ def ask_ai(prompt):
     except AIServiceError:
         raise
     except Exception as exc:
-        status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        status, diagnostic = _gemini_error_details(exc, key)
+        app.logger.warning("Gemini request failed: type=%s status=%s message=%s", type(exc).__name__, status or "unknown", diagnostic)
         if status in (401, 403):
-            raise AIConfigurationError("Gemini rejected GEMINI_API_KEY. Check the key in .env and restart the app.") from exc
+            raise AIConfigurationError("Gemini rejected the API key or this key lacks permission. Check GEMINI_API_KEY in your deployment environment.") from exc
         if status == 429:
-            raise AIServiceError("Gemini quota is currently exhausted. Please wait and try again later.") from exc
+            raise AIServiceError("Gemini quota or rate limit reached. Please wait and try again later.") from exc
         if status == 404:
-            raise AIConfigurationError("Gemini model is unavailable to this API key. Check GEMINI_MODEL in .env and restart the app.") from exc
+            raise AIConfigurationError(f"Gemini model '{model}' was not found or is unavailable to this API key. Check GEMINI_MODEL.") from exc
         if status == 400:
-            raise AIConfigurationError("Gemini configuration is invalid. Check GEMINI_MODEL in .env and restart the app.") from exc
-        raise AIServiceError("Gemini could not complete the request. Check your network connection and try again.") from exc
+            raise AIServiceError(f"Gemini rejected the request (HTTP 400). Check the model and request configuration. {diagnostic}") from exc
+        if isinstance(exc, (TimeoutError, socket.timeout)) or "timeout" in type(exc).__name__.lower():
+            raise AIServiceError("Gemini timed out. Please try again.") from exc
+        if status and status >= 500:
+            raise AIServiceError("Gemini is temporarily unavailable. Please try again shortly.") from exc
+        if isinstance(exc, (ConnectionError, OSError)) or any(word in type(exc).__name__.lower() for word in ("connect", "transport", "network")):
+            raise AIServiceError("Could not connect to Gemini. Check the server's network connection and try again.") from exc
+        raise AIServiceError("Gemini could not complete the request. Please try again. If this continues, check the server log for the diagnostic.") from exc
 
 @app.route("/ai")
 @login_required
