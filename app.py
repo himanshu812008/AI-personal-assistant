@@ -297,6 +297,22 @@ class AIServiceError(RuntimeError):
     pass
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+GEMINI_REQUEST_TIMEOUT_MS = 12_000
+GEMINI_RETRY_ATTEMPTS = 2
+
+def gemini_http_options(types):
+    """Bound retry time so transient upstream errors can recover before Gunicorn times out."""
+    return types.HttpOptions(
+        timeout=GEMINI_REQUEST_TIMEOUT_MS,
+        retry_options=types.HttpRetryOptions(
+            attempts=GEMINI_RETRY_ATTEMPTS,
+            initial_delay=0.5,
+            max_delay=1.0,
+            exp_base=2.0,
+            jitter=0.2,
+            http_status_codes=[408, 429, 500, 502, 503, 504],
+        ),
+    )
 
 def _gemini_error_details(exc, api_key):
     """Extract diagnostics across google-genai and transport exceptions."""
@@ -331,7 +347,7 @@ def ask_ai(prompt):
     except ImportError as exc:
         raise AIConfigurationError("Gemini support is not installed. Run: python -m pip install -r requirements.txt") from exc
     try:
-        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=30000))
+        client = genai.Client(api_key=key, http_options=gemini_http_options(types))
         response = client.models.generate_content(
             model=model,
             contents=prompt,
